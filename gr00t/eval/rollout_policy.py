@@ -248,6 +248,38 @@ class _RobustAsyncVectorEnv(gym.vector.AsyncVectorEnv):
         return infos
 
 
+def _vector_info_value(infos: dict, env_idx: int, key: str):
+    mask = infos.get(f"_{key}")
+    if key not in infos or (mask is not None and not mask[env_idx]):
+        return None
+    return infos[key][env_idx]
+
+
+def _episode_step_info_value(env_infos: dict, env_idx: int, key: str, episode_ended: bool):
+    """Prefer the ending episode's info over the next episode's reset info."""
+    final_infos = env_infos.get("final_info")
+    if episode_ended and final_infos is not None:
+        mask = env_infos.get("_final_info")
+        if mask is None or mask[env_idx]:
+            if isinstance(final_infos, dict):
+                return _vector_info_value(final_infos, env_idx, key)
+            final_info = final_infos[env_idx]
+            if final_info is not None:
+                return final_info.get(key)
+    return _vector_info_value(env_infos, env_idx, key)
+
+
+def _rollout_step_success(env_infos: dict, env_idx: int, episode_ended: bool) -> bool:
+    value = _episode_step_info_value(env_infos, env_idx, "success", episode_ended)
+    if value is None:
+        return False
+    if isinstance(value, (list, np.ndarray)):
+        return bool(np.any(value))
+    if isinstance(value, (bool, int, np.bool_, np.integer)):
+        return bool(value)
+    raise ValueError(f"Unknown success dtype: {type(value)}")
+
+
 def _macro_step_env_steps(env_infos: dict, env_idx: int) -> int:
     """Inner env-steps advanced by one macro-step for ``env_idx``.
 
@@ -264,18 +296,8 @@ def _macro_step_env_steps(env_infos: dict, env_idx: int) -> int:
     macro-step is silently counted as 0 env-steps and ``episode_length``
     collapses to 0, tripping the zero-length-episode invariant downstream.
     """
-    final_info = env_infos.get("final_info")
-    if final_info is not None and final_info[env_idx] is not None:
-        step_info = final_info[env_idx]
-        if "n_env_steps" in step_info:
-            return int(step_info["n_env_steps"])
-    if "n_env_steps" in env_infos:
-        # The key can be present with a None entry for this env; count 0 rather
-        # than calling int(None).
-        n_env_steps = env_infos["n_env_steps"][env_idx]
-        if n_env_steps is not None:
-            return int(n_env_steps)
-    return 0
+    n_env_steps = _episode_step_info_value(env_infos, env_idx, "n_env_steps", True)
+    return int(n_env_steps) if n_env_steps is not None else 0
 
 
 # An env that keeps returning invalid episodes would never meet its episode quota.
@@ -334,50 +356,21 @@ def _collect_rollout_episodes(
             # NOTE (FY): Currently we don't properly handle policy reset. For now, our policy are stateless,
             # but in the future if we need policy to be stateful, we need to detect env reset and call policy.reset()
             for env_idx in range(n_envs):
-                if "success" in env_infos:
-                    env_success = env_infos["success"][env_idx]
-                    if isinstance(env_success, list):
-                        env_success = np.any(env_success)
-                    elif isinstance(env_success, np.ndarray):
-                        env_success = np.any(env_success)
-                    elif isinstance(env_success, bool):
-                        env_success = env_success
-                    elif isinstance(env_success, int):
-                        env_success = bool(env_success)
-                    else:
-                        raise ValueError(f"Unknown success dtype: {type(env_success)}")
-                    current_successes[env_idx] |= bool(env_success)
-                else:
-                    current_successes[env_idx] = False
-
-                if "final_info" in env_infos and env_infos["final_info"][env_idx] is not None:
-                    env_success = env_infos["final_info"][env_idx]["success"]
-                    if isinstance(env_success, list):
-                        env_success = any(env_success)
-                    elif isinstance(env_success, np.ndarray):
-                        env_success = np.any(env_success)
-                    elif isinstance(env_success, bool):
-                        env_success = env_success
-                    elif isinstance(env_success, int):
-                        env_success = bool(env_success)
-                    else:
-                        raise ValueError(f"Unknown success dtype: {type(env_success)}")
-                    current_successes[env_idx] |= bool(env_success)
+                episode_ended = bool(terminations[env_idx] or truncations[env_idx])
+                current_successes[env_idx] |= _rollout_step_success(
+                    env_infos, env_idx, episode_ended
+                )
                 current_rewards[env_idx] += rewards[env_idx]
                 current_lengths[env_idx] += _macro_step_env_steps(env_infos, env_idx)
 
                 # If episode ended, store results
-                if terminations[env_idx] or truncations[env_idx]:
+                if episode_ended:
                     if counted_per_env[env_idx] >= quotas[env_idx]:
                         # This env has already contributed its share of episodes.
                         current_successes[env_idx] = False
                         current_rewards[env_idx] = 0.0
                         current_lengths[env_idx] = 0
                         continue
-                    if "final_info" in env_infos:
-                        current_successes[env_idx] |= any(
-                            env_infos["final_info"][env_idx]["success"]
-                        )
                     if "task_progress" in env_infos:
                         episode_infos["task_progress"].append(
                             env_infos["task_progress"][env_idx][-1]
