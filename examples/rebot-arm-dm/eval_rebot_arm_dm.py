@@ -174,6 +174,17 @@ class RebotArmDMAdapter:
             )
 
         full = np.concatenate([single_arm, gripper], axis=0)
+
+        # Fail closed before the evaluation loop can forward invalid targets
+        # to the robot driver. Finite range/joint-limit validation is separate.
+        if not np.isfinite(full).all():
+            invalid = {
+                key: float(full[i])
+                for i, key in enumerate(self.action_output_keys)
+                if not np.isfinite(full[i])
+            }
+            raise ValueError(f"Policy produced non-finite action at timestep {t}: {invalid}")
+
         return {key: float(full[i]) for i, key in enumerate(self.action_output_keys)}
 
     def get_action(self, obs: dict) -> list[dict[str, float]]:
