@@ -377,8 +377,15 @@ def _collect_rollout_episodes(
                         )
                     if "q_score" in env_infos:
                         episode_infos["q_score"].append(np.max(env_infos["q_score"][env_idx]))
-                    if "valid" in env_infos:
-                        episode_infos["valid"].append(all(env_infos["valid"][env_idx]))
+                    valid = _episode_step_info_value(env_infos, env_idx, "valid", True)
+                    is_valid = valid is None or bool(np.all(valid))
+                    # Missing validity is allowed, but must never reuse a sibling
+                    # or previous episode's validity. Keep the optional list
+                    # aligned even when the first explicit label arrives late.
+                    if valid is not None and "valid" not in episode_infos:
+                        episode_infos["valid"] = [True] * len(episode_successes)
+                    if "valid" in episode_infos:
+                        episode_infos["valid"].append(is_valid)
                     # Accumulate per-episode results. Both lists are captured
                     # BEFORE the per-env trackers are reset to 0 below — without
                     # this ordering downstream consumers silently see
@@ -388,26 +395,19 @@ def _collect_rollout_episodes(
                     episode_successes.append(current_successes[env_idx])
                     # Reset trackers for this environment.
                     current_successes[env_idx] = False
-                    # only update completed_episodes if valid
-                    if "valid" in episode_infos:
-                        if episode_infos["valid"][-1]:
-                            consecutive_invalid[env_idx] = 0
-                            counted_per_env[env_idx] += 1
-                            completed_episodes += 1
-                            pbar.update(1)
-                        else:
-                            consecutive_invalid[env_idx] += 1
-                            if consecutive_invalid[env_idx] >= _MAX_CONSECUTIVE_INVALID_EPISODES:
-                                raise RuntimeError(
-                                    f"Env {env_idx} returned {consecutive_invalid[env_idx]} invalid "
-                                    f"episodes in a row and cannot reach its quota of "
-                                    f"{quotas[env_idx]} valid episodes."
-                                )
-                    else:
-                        # envs don't return valid
+                    if is_valid:
+                        consecutive_invalid[env_idx] = 0
                         counted_per_env[env_idx] += 1
                         completed_episodes += 1
                         pbar.update(1)
+                    else:
+                        consecutive_invalid[env_idx] += 1
+                        if consecutive_invalid[env_idx] >= _MAX_CONSECUTIVE_INVALID_EPISODES:
+                            raise RuntimeError(
+                                f"Env {env_idx} returned {consecutive_invalid[env_idx]} invalid "
+                                f"episodes in a row and cannot reach its quota of "
+                                f"{quotas[env_idx]} valid episodes."
+                            )
                     # Reset with `0.0` to match the `[0.0] * n_envs` init and the
                     # `float(...)` cast above; otherwise the per-env entry's
                     # static type silently flips int <-> float across iterations.
