@@ -108,3 +108,83 @@ def test_two_envs_do_not_mix_reset_success_or_lose_previous_success():
     assert success == [False, True]
     assert length == [1, 5]
     assert reward == [1.0, 2.0]
+
+
+def _validity_step(valid=None, **extra):
+    info = {"n_env_steps": [1], **extra}
+    if valid is not None:
+        info["valid"] = valid
+    return [True], info
+
+
+def _collect_validity(steps, n_episodes=1, n_envs=1):
+    successes, lengths, rewards, infos = _collector()(
+        ScriptedEnv(steps, n_envs), Policy(), n_episodes, n_envs, None
+    )
+    assert len(successes) == len(lengths) == len(rewards)
+    assert all(len(values) == len(successes) for values in infos.values())
+    return infos
+
+
+@pytest.mark.parametrize(
+    "final_info",
+    [
+        [{"valid": [False], "n_env_steps": 1}],
+        {"valid": [[False]], "n_env_steps": [1]},
+    ],
+)
+def test_terminal_validity_over_reset_validity(final_info):
+    infos = _collect_validity(
+        [_validity_step([[True]], final_info=final_info), _validity_step([[True]])]
+    )
+    assert infos["valid"] == [False, True]
+
+
+def test_missing_validity_after_invalid_is_not_stale():
+    infos = _collect_validity([_validity_step([[False]]), _validity_step()])
+    assert infos["valid"] == [False, True]
+
+
+def test_late_first_validity_backfills_earlier_rows():
+    infos = _collect_validity(
+        [_validity_step(), _validity_step([[False]]), _validity_step([[True]])],
+        n_episodes=2,
+    )
+    assert infos["valid"] == [True, False, True]
+
+
+def test_masked_validity_placeholder_is_missing():
+    infos = _collect_validity([_validity_step([[False]], _valid=[False])])
+    assert "valid" not in infos
+
+
+def test_scalar_validity_flag():
+    infos = _collect_validity([_validity_step([np.bool_(True)])])
+    assert infos["valid"] == [True]
+
+
+def test_missing_terminal_validity_does_not_use_reset_validity():
+    infos = _collect_validity(
+        [_validity_step([[False]], final_info=[{"n_env_steps": 1}])]
+    )
+    assert "valid" not in infos
+
+
+def test_no_validity_still_omits_key():
+    infos = _collect_validity([_validity_step(), _validity_step()], n_episodes=2)
+    assert "valid" not in infos
+
+
+def test_invalid_sibling_does_not_poison_missing_sibling():
+    steps = [
+        ([True, True], {"n_env_steps": [1, 1], "valid": [[False], [False]],
+                        "_valid": [True, False]}),
+        ([True, True], {"n_env_steps": [1, 1], "valid": [[True], [False]]}),
+    ]
+    infos = _collect_validity(steps, n_episodes=2, n_envs=2)
+    assert infos["valid"] == [False, True, True]
+
+
+def test_explicit_invalid_guard_unchanged():
+    with pytest.raises(RuntimeError, match="100 invalid"):
+        _collect_validity([_validity_step([[False]])] * 100)
