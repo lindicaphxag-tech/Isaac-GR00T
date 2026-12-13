@@ -1,0 +1,84 @@
+    def step(self, action):
+        """
+        action: dict: key-value pairs where the values are of shape (n_action_steps,) + action_shape
+        """
+        # A terminal/truncated macro-step cannot be advanced without reset.
+        # Previously the loop broke before defining env_state and eventually
+        # raised UnboundLocalError while constructing the result info.
+        if self.done and self.done[-1]:
+            raise RuntimeError("MultiStepWrapper.step() called after episode end; reset() first")
+
+        states = []
+        rewards = []
+        dones = []
+        terminated = False
+        truncated = False
+        n_env_steps = 0
+        for step in range(self.n_action_steps):
+            act = {}
+            for key, value in action.items():
+                act[key] = value[step, :]
+            if len(self.done) > 0 and self.done[-1]:
+                # An episode boundary has already occurred.
+                break
+            observation, reward, step_terminated, step_truncated, info = super().step(act)
+            n_env_steps += 1
+            # TODO: assign meaningful values
+            env_state = {"states": [], "model": []}
+            states.append(env_state["states"])
+            rewards.append(reward)
+            self.obs.append(observation)
+            self.reward.append(reward)
+            if (self.max_episode_steps is not None) and (
+                len(self.reward) >= self.max_episode_steps
+            ):
+                # truncation
+                step_truncated = True
+
+            terminated = bool(terminated or step_terminated)
+            truncated = bool(truncated or step_truncated)
+            done = terminated or truncated
+            dones.append(done)
+            self.done.append(done)
+            self._add_info(info)
+
+        observation = self._get_obs(self.video_delta_indices, self.state_delta_indices)
+        reward = aggregate(self.reward, self.reward_agg_method)
+        info = dict_take_last_n(self.info, self.n_action_steps)
+        states = np.array(states)
+        rewards = np.array(rewards)
+        dones = np.array(dones)
+        info["states"] = states
+        info["rewards"] = rewards
+        info["model"] = env_state["model"]
+        info["actions"] = action
+        info["dones"] = dones
+        # Inner env-steps taken this macro-step (< n_action_steps if `done` fires
+        # mid-chunk); run_rollout_gymnasium_policy sums it for episode_length.
+        info["n_env_steps"] = n_env_steps
+        if "intermediate_signals" in info:
+            # "intermediate_signals" contain the metrics for 5DC tasks to indicate language following
+            # Here we turn a list of dicts into a dict of lists
+            """
+            Example of the ultimate format of `info["intermediate_signals"]`:
+            {
+                'grasp_obj': [True, ..., True],
+                'grasp_distractor_obj': [False, ..., False],
+                'gripper_obj_dist': [0.0004638251298563212, ..., 0.0004638251298563212],
+                'gripper_distractor_dist': [0.0023107511879928433, ..., 0.0023107511879928433]
+            }
+            The length is `n_action_steps`.
+            """
+            info["intermediate_signals"] = compress_dict_list(list(info["intermediate_signals"]))
+
+        if self.terminate_on_success and any(info["success"]):
+            # Preserve the existing success contract: finish the issued macro-step,
+            # then report task success as an episode boundary owned by this wrapper.
+            terminated = True
+            if len(self.done) > 0:
+                self.done[-1] = True
+            if len(info["dones"]) > 0:
+                info["dones"][-1] = True
+
+        return observation, reward, terminated, truncated, info
+
